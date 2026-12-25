@@ -1,0 +1,58 @@
+name: ventura build
+on:
+  push:
+    paths: [".github/workflows/ventura.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: callbacked/kinesis
+          ref: 5c78485f48c0758e2ce46ee11d3aaa070d827b75
+      - name: apply the Ventura changes
+        shell: python3 {0}
+        run: |
+          import re, pathlib
+          src = pathlib.Path("Sources/Kinesis")
+          def sub(path, old, new, count=1):
+              p = pathlib.Path(path); s = p.read_text()
+              assert s.count(old) == count, (str(path), old, s.count(old))
+              p.write_text(s.replace(old, new))
+          sub("Package.swift", ".macOS(.v14)", ".macOS(.v13)")
+          sub("Packaging/Info.plist", "<string>14.0</string>", "<string>13.0</string>")
+          n = 0
+          for p in src.glob("*.swift"):
+              s, k = re.subn(r"(\.onChange\(of: [^\n{]*\) \{ )_, (\w+) in", r"\1\2 in", p.read_text())
+              if k: p.write_text(s); n += k
+          assert n == 10, n
+          sub(src/"SetupView.swift", ".symbolEffect(.replace)", ".opacity", 2)
+          for w, c in [("before", "secondary"), ("strong", "ink"), ("after", "secondary")]:
+              t = f"Text(words.{w}).foreground%s(KinesisStyle.{c})"
+              sub(src/"OverviewPage.swift", t % "Style", t % "Color")
+          f = src/"FrameTicker.swift"
+          sub(f, "var link: CADisplayLink?", "var link: AnyObject?")
+          sub(f, "if timerInterval == nil,", "if #available(macOS 14, *), timerInterval == nil,")
+          sub(f, "            let timer = Timer(timeInterval: timerInterval ?? 1.0 / 120,",
+              "            let fastest = NSScreen.screens.map(\\.maximumFramesPerSecond).max() ?? 60\n"
+              "            let timer = Timer(timeInterval: timerInterval ?? 1.0 / Double(max(60, fastest) * 2),")
+          sub(f, "    private func follow(_ screen: NSScreen) {\n        link?.invalidate()",
+              "    @available(macOS 14, *)\n    private func follow(_ screen: NSScreen) {\n"
+              "        (self.link as? CADisplayLink)?.invalidate()")
+          sub(f, "    @objc private func frame(", "    @available(macOS 14, *)\n    @objc private func frame(")
+          sub(f, "    func stop() {\n        link?.invalidate()",
+              "    func stop() {\n        if #available(macOS 14, *) { (link as? CADisplayLink)?.invalidate() }")
+      - name: build the app
+        run: ./scripts/build.sh
+      - name: check it targets macOS 13 on Intel
+        run: |
+          vtool -arch x86_64 -show-build dist/Kinesis.app/Contents/MacOS/Kinesis | tee build.txt
+          grep -Eq 'minos 13\.0' build.txt
+          ditto -c -k --keepParent dist/Kinesis.app Kinesis-Ventura.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kinesis-Ventura
+          path: Kinesis-Ventura.zip
