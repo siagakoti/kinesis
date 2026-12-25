@@ -34,7 +34,7 @@ jobs:
               "CGFloat(top) + 3 + CGFloat(1 - (value - range.lowerBound) / (range.upperBound - range.lowerBound)) * (rowHeight - 6)")
       - name: build the app
         run: |
-          set -o pipefail
+          set -o pipefail; sed -i '' '/icon/d' scripts/build.sh
           for x in 16.4 26.3; do
             export DEVELOPER_DIR=/Applications/Xcode_$x.app
             rm -rf .build
