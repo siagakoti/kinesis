@@ -1,0 +1,52 @@
+name: ventura build 2
+on:
+  push:
+    paths: [".github/workflows/ventura-2.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: first round of changes
+        run: |
+          ruby -ryaml -e 'puts YAML.load(File.read(".github/workflows/ventura.yml").sub(/^on:/, "x:"))["jobs"]["app"]["steps"][1]["run"]' > ../1.py
+          python3 ../1.py
+      - name: second round of changes
+        shell: python3 {0}
+        run: |
+          import pathlib
+          def sub(f, old, new):
+              p = pathlib.Path(f); s = p.read_text()
+              assert s.count(old) == 1, (f, old)
+              p.write_text(s.replace(old, new))
+          K = "Sources/Kinesis/"
+          sub("Package.swift", ".macOS(.v13)", '.macOS("13.3")')
+          sub("Packaging/Info.plist", "<string>13.0</string>", "<string>13.3</string>")
+          sub(K+"HandSceneView.swift", "static let defaultValue: NSImage? = nil", "static var defaultValue: NSImage? { nil }")
+          sub(K+"MotionReadings.swift", "size: 10)).foregroundStyle(", "size: 10)).foregroundColor(")
+          R = K+"ReadingsPage.swift"
+          sub(R, ".foregroundStyle(KinesisStyle.secondary), at:", ".foregroundColor(KinesisStyle.secondary), at:")
+          sub(R, "30 + (t - start) / 1_000_000 * width", "30 + CGFloat((t - start) / 1_000_000) * width")
+          sub(R, "top + 3 + (1 - (value - range.lowerBound) / (range.upperBound - range.lowerBound)) * (rowHeight - 6)",
+              "CGFloat(top) + 3 + CGFloat(1 - (value - range.lowerBound) / (range.upperBound - range.lowerBound)) * (rowHeight - 6)")
+      - name: build the app
+        run: |
+          set -o pipefail
+          for x in 16.4 26.3; do
+            export DEVELOPER_DIR=/Applications/Xcode_$x.app
+            rm -rf .build
+            if ./scripts/build.sh 2>&1 | tee ../log; then echo "::notice::built with Xcode $x"; exit 0; fi
+            grep -E ' error: |^error: ' ../log | sort -u | head -5 | sed "s|^.*/Sources/|Xcode $x |;s|^|::error::|" || true
+          done
+          exit 1
+      - name: package it
+        run: |
+          vtool -arch x86_64 -show-build dist/Kinesis.app/Contents/MacOS/Kinesis | grep 'minos 13\.3'
+          ditto -c -k --keepParent dist/Kinesis.app Kinesis-Ventura.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kinesis-Ventura
+          path: Kinesis-Ventura.zip
