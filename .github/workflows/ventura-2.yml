@@ -13,7 +13,7 @@ jobs:
       - name: first round of changes
         run: |
           ruby -ryaml -e 'puts YAML.load(File.read(".github/workflows/ventura.yml").sub(/^on:/, "x:"))["jobs"]["app"]["steps"][1]["run"]' > ../1.py
-          python3 ../1.py
+          git fetch -q --depth=1 https://github.com/callbacked/kinesis 1c9b1f05b5faa897752daace7049e79646600502 && git checkout FETCH_HEAD -- Sources && python3 ../1.py
       - name: second round of changes
         shell: python3 {0}
         run: |
