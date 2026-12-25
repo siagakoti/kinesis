@@ -61,10 +61,10 @@ jobs:
                func restartMotionStreams() {
                    guard let session, !stopping, !disconnecting else { return }
           diff --git a/Sources/Kinesis/BandModel.swift b/Sources/Kinesis/BandModel.swift
-          index 75a81bc..d5ba9ac 100644
+          index 75a81bc..1000175 100644
           --- a/Sources/Kinesis/BandModel.swift
           +++ b/Sources/Kinesis/BandModel.swift
-          @@ -133,4 +133,19 @@ final class BandModel: ObservableObject {
+          @@ -133,4 +133,28 @@ final class BandModel: ObservableObject {
                    }
                }
           +    /// Thumb flicks move the pointer, and the arm doesn't.
@@ -72,10 +72,19 @@ jobs:
           +        didSet {
           +            defaults.set(thumbGlide, forKey: "thumbGlide")
           +            glide.stop()
+          +            thumbScrolling = false
+          +            middlePress = nil
           +            cursorPacer.clear()
           +            cursorNeedsAnchor = true
           +        }
           +    }
+          +    /// Flicks scroll instead of moving the pointer, until the middle pinch is held again.
+          +    @Published private(set) var thumbScrolling = false
+          +    private var scrollRest = SIMD2<Double>.zero
+          +    /// When the middle finger pinched, until it lets go or counts as a hold.
+          +    private var middlePress: Double?
+          +    private static let middleHoldTime = 0.45
+          +    private static let scrollReach = 2.5
           +    private var glide = ThumbGlide()
           +    /// Where the glide put the pointer, kept to a fraction of a point.
           +    private var glideAt: CGPoint?
@@ -84,31 +93,56 @@ jobs:
           +    @Published private(set) var trackpadTesting = false
                static let standardSteadiness = 0.5
                @Published var cursorSteadiness = standardSteadiness {
-          @@ -476,4 +491,5 @@ final class BandModel: ObservableObject {
+          @@ -476,4 +500,5 @@ final class BandModel: ObservableObject {
                    startsAutomatically = defaults.bool(forKey: "startsAutomatically")
                    developerMode = defaults.bool(forKey: "developerMode")
           +        thumbGlide = defaults.bool(forKey: "thumbGlide")
                    let speed = defaults.double(forKey: "pointerSpeed")
                    if PointerReach.speeds.contains(speed) {
-          @@ -807,4 +823,5 @@ final class BandModel: ObservableObject {
+          @@ -807,4 +832,7 @@ final class BandModel: ObservableObject {
                    cursorPacer.clear()
                    pointerHome.reset()
           +        glide.stop()
+          +        thumbScrolling = false
+          +        middlePress = nil
                    cursorLastPosted = nil
                    if enabled {
-          @@ -863,7 +880,46 @@ final class BandModel: ObservableObject {
+          @@ -863,7 +891,72 @@ final class BandModel: ObservableObject {
                }
            
           +    /// Posts this frame's share of a thumb glide.
           +    private func flushThumbGlide(at now: Double) {
           +        airPointer.discard()
+          +        cursorPacer.clear()
+          +        cursorNeedsAnchor = true
           +        guard airCursorEnabled, canUseAirCursor, !cursorRepositioning else { glide.stop(); return }
           +        guard controls.trusted else { pause(); return }
+          +        if let pressed = middlePress, now - pressed >= Self.middleHoldTime {
+          +            middlePress = nil
+          +            glide.stop()
+          +            scrollRest = .zero
+          +            thumbScrolling.toggle()
+          +            NSSound(named: thumbScrolling ? "Pop" : "Tink")?.play()
+          +            lastAction = thumbScrolling ? "Flicks scroll" : "Flicks move the pointer"
+          +        }
+          +        if thumbScrolling {
+          +            guard let moved = glide.step(at: now) else { return }
+          +            scrollRest = scrollRest + moved * Self.scrollReach
+          +            let x = scrollRest.x.rounded(.towardZero), y = scrollRest.y.rounded(.towardZero)
+          +            guard x != 0 || y != 0 else { return }
+          +            scrollRest = scrollRest - SIMD2(x, y)
+          +            do { try controls.scroll(x: Int32(x), y: Int32(y)) } catch {
+          +                self.error = error.localizedDescription
+          +                pause()
+          +            }
+          +            return
+          +        }
+          +        let aiming = glide.stepping
           +        guard let moved = glide.step(at: now), let location = controls.cursorLocation else { return }
           +        // The system can report the pointer a frame late, so go on from where the glide put it.
           +        var from = location
           +        if let glideAt, hypot(glideAt.x - location.x, glideAt.y - location.y) < 80 { from = glideAt }
-          +        let scale = cursorSpeed / PointerReach.standardSpeed
+          +        let scale = aiming ? 1 : cursorSpeed / PointerReach.standardSpeed
           +        let target = CGPoint(x: from.x + moved.x * scale, y: from.y + moved.y * scale)
           +        do {
           +            if heldButton != nil { learned(.drag) }
@@ -140,15 +174,20 @@ jobs:
                /// Posts this frame's share of the movement.
                private func flushCursorMovement() {
                    let now = clock()
-          +        if thumbGlide { flushThumbGlide(at: now); return }
+          +        if thumbGlide {
+          +            // A pinch held on drags with the arm, as the thumb is busy pinching.
+          +            guard heldButton != nil, now - (lastPress?.time ?? now) > 0.3 else { flushThumbGlide(at: now); return }
+          +        }
                    guard airCursorEnabled, canUseAirCursor, now - cursorLastOrientation <= 0.15 else { cursorPacer.clear(); return }
                    guard controls.trusted else { pause(); return }
-          @@ -1358,4 +1414,14 @@ final class BandModel: ObservableObject {
+          @@ -1358,4 +1451,16 @@ final class BandModel: ObservableObject {
                            }
                        }
           +            if airCursorEnabled, thumbGlide, case .swipe(let direction) = gesture {
+          +                // A pinch can read as a flick too. While one is held, the pointer stays put.
+          +                guard heldButton == nil, middlePress == nil else { return }
           +                if !glide.moving { glideAt = nil }
-          +                glide.flick(direction, at: now)
+          +                glide.flick(direction, at: now, steps: !thumbScrolling)
           +                lastDirection = direction
           +                lastGesture = gesture.label
           +                recognizedGesture = gesture
@@ -158,12 +197,49 @@ jobs:
           +            }
                        if airCursorEnabled { steadyCursor(until: now + 0.12) }
                        let action: MacAction
-          @@ -1587,4 +1653,5 @@ final class BandModel: ObservableObject {
+          @@ -1576,4 +1681,8 @@ final class BandModel: ObservableObject {
+                       }
+                       if pinchedFinger == message.finger { pinchedFinger = nil }
+          +            if message.finger == "middle", middlePress != nil {
+          +                middlePress = nil
+          +                rightClickOnRelease()
+          +            }
+                       return
+                   }
+          @@ -1587,4 +1696,12 @@ final class BandModel: ObservableObject {
                    if airPointer.approach != .tracking { guardCursorClick(at: message.receivedAt - linkDelay) }
                    pinchedFinger = message.finger
           +        glide.stop()
+          +        // With thumb glide a held middle pinch switches to scrolling, so its click waits
+          +        // for the release.
+          +        if thumbGlide, message.finger == "middle" {
+          +            if heldButton != nil { releaseHeldButton() }
+          +            middlePress = now
+          +            return
+          +        }
                    let button: CGMouseButton = message.finger == "index" ? .left : .right
                    // One button at a time, like a trackpad.
+          @@ -1615,4 +1732,20 @@ final class BandModel: ObservableObject {
+               }
+           
+          +    private func rightClickOnRelease() {
+          +        do {
+          +            let point = controls.cursorLocation
+          +            try controls.mouseButton(.right, down: true, clicks: 1, at: point)
+          +            try controls.mouseButton(.right, down: false, clicks: 1, at: point)
+          +            learned(.rightClick)
+          +            lastAction = "Right click"
+          +            recognizedGesture = .tap(.middleTap)
+          +            gestureCount += 1
+          +            totalGestureCount += 1
+          +        } catch {
+          +            self.error = error.localizedDescription
+          +            pause()
+          +        }
+          +    }
+          +
+               /// Absorbs the drift after a pinch or a release: movement still waiting is dropped
+               /// with it, as it would carry the pointer on past the click.
           diff --git a/Sources/Kinesis/BandModelRecording.swift b/Sources/Kinesis/BandModelRecording.swift
           index 02b437c..b7010a5 100644
           --- a/Sources/Kinesis/BandModelRecording.swift
@@ -176,16 +252,17 @@ jobs:
                            while model.modelCaptureStatus.phase != .ready {
                                guard model.live, model.modelCaptureStatus.active, ContinuousClock.now < readyDeadline else {
           diff --git a/Sources/Kinesis/CursorPage.swift b/Sources/Kinesis/CursorPage.swift
-          index fe96e51..eead35f 100644
+          index fe96e51..08ba4a5 100644
           --- a/Sources/Kinesis/CursorPage.swift
           +++ b/Sources/Kinesis/CursorPage.swift
-          @@ -18,4 +18,5 @@ struct CursorPage: View {
+          @@ -18,4 +18,6 @@ struct CursorPage: View {
                private var status: String? {
                    if model.cursorRepositioning { return "parked · let go of Option" }
-          +        if model.airCursorEnabled, model.thumbGlide { return "flick your thumb to glide · flick back to brake · pinch to click · esc to stop" }
+          +        if model.airCursorEnabled, model.thumbGlide { return model.thumbScrolling ? "flick to scroll · hold a middle pinch to go back to the pointer · esc to stop"
+          +            : "one flick for a small step · quick flicks to glide · hold a middle pinch to scroll · esc to stop" }
                    if model.airCursorEnabled { return "pinch to click · hold to drag · middle pinch to right-click · esc to stop" }
                    return model.canUseAirCursor ? nil : "connect your band and turn on controls"
-          @@ -33,5 +34,16 @@ struct CursorPage: View {
+          @@ -33,5 +35,16 @@ struct CursorPage: View {
                            Text(status).font(KinesisType.caption).foregroundStyle(KinesisStyle.secondary)
                        }
           -            ArmMirror(model: model)
@@ -203,6 +280,35 @@ jobs:
           +            }
            
                        Lever(title: "speed", value: String(format: "%.0f° across this screen", degreesAcross), slower: "slower", faster: "faster",
+          diff --git a/Sources/Kinesis/MacShortcuts.swift b/Sources/Kinesis/MacShortcuts.swift
+          index a513b92..0c17cd1 100644
+          --- a/Sources/Kinesis/MacShortcuts.swift
+          +++ b/Sources/Kinesis/MacShortcuts.swift
+          @@ -18,4 +18,11 @@ protocol MacControls {
+               /// `clicks` is 1 for a click and 2 for the second press of a double-click.
+               func mouseButton(_ button: CGMouseButton, down: Bool, clicks: Int, at point: CGPoint?) throws
+          +    /// Scrolls what is under the pointer. Down and right are positive when the page
+          +    /// itself moves that way, as under a finger.
+          +    func scroll(x: Int32, y: Int32) throws
+          +}
+          +
+          +extension MacControls {
+          +    func scroll(x: Int32, y: Int32) throws {}
+           }
+           
+          @@ -72,4 +79,12 @@ struct MacShortcuts: MacControls {
+               }
+           
+          +    func scroll(x: Int32, y: Int32) throws {
+          +        guard trusted else { throw KinesisError(message: "Allow Kinesis in Accessibility to scroll.") }
+          +        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: y, wheel2: x, wheel3: 0) else {
+          +            throw KinesisError(message: "macOS couldn't create the scroll")
+          +        }
+          +        event.post(tap: .cghidEventTap)
+          +    }
+          +
+               static func buttonEvent(_ button: CGMouseButton, down: Bool, clicks: Int, at location: CGPoint) throws -> CGEvent {
+                   let type: CGEventType = button == .right ? (down ? .rightMouseDown : .rightMouseUp) : (down ? .leftMouseDown : .leftMouseUp)
           diff --git a/Sources/Kinesis/PairingPresentation.swift b/Sources/Kinesis/PairingPresentation.swift
           index 8a0848e..ba48b73 100644
           --- a/Sources/Kinesis/PairingPresentation.swift
@@ -444,16 +550,17 @@ jobs:
                        return modelCapture.drainEvents()
           diff --git a/Sources/KinesisCore/ThumbGlide.swift b/Sources/KinesisCore/ThumbGlide.swift
           new file mode 100644
-          index 0000000..2b795ed
+          index 0000000..4c7417a
           --- /dev/null
           +++ b/Sources/KinesisCore/ThumbGlide.swift
-          @@ -0,0 +1,56 @@
+          @@ -0,0 +1,80 @@
           +import Foundation
           +
           +/// Moves the pointer by thumb flicks, with the arm at rest. The band reports that the
           +/// thumb flicked and which way, not how far it slid, so each flick is a push: the
           +/// pointer glides off and slows to a stop. A flick the same way adds speed, one
-          +/// across turns it, and one back brakes.
+          +/// across turns it, and one back brakes. With `steps` on, a single flick from rest is one
+          +/// small step for aiming, and only a second quick one starts a glide.
           +public struct ThumbGlide: Sendable {
           +    /// Points per second one flick adds, the most a run of flicks reaches, how fast a
           +    /// glide fades (per second), and the speed that counts as stopped.
@@ -463,16 +570,24 @@ jobs:
           +    static let rest = 14.0
           +    /// Slower than this, a flick back is a new move, not a brake.
           +    static let brakeSpeed = 60.0
+          +    /// How far one aiming step goes in points, how sharply it stops, and how soon
+          +    /// a second flick must follow to glide instead.
+          +    static let stepLength = 14.0
+          +    static let stepFriction = 12.0
+          +    static let quick = 0.5
           +
           +    public private(set) var velocity = SIMD2<Double>.zero
+          +    /// The current movement is an aiming step, which keeps its length at any pointer speed.
+          +    public private(set) var stepping = false
           +    private var last: Double?
+          +    private var lastFlick: (way: SIMD2<Double>, time: Double)?
           +
           +    public init() {}
           +
           +    public var moving: Bool { velocity != .zero }
           +
           +    /// `x` grows to the right and `y` downward, as on screen.
-          +    public mutating func flick(_ direction: SwipeDirection, at time: Double) {
+          +    public mutating func flick(_ direction: SwipeDirection, at time: Double, steps: Bool = false) {
           +        let way: SIMD2<Double>
           +        switch direction {
           +        case .left: way = SIMD2(-1, 0)
@@ -481,8 +596,16 @@ jobs:
           +        case .down: way = SIMD2(0, 1)
           +        }
           +        let along = velocity.x * way.x + velocity.y * way.y
-          +        if along < -Self.brakeSpeed { stop(); return }
+          +        if !stepping, along < -Self.brakeSpeed { stop(); return }
+          +        let followsUp = lastFlick.map { $0.way == way && time - $0.time <= Self.quick } ?? false
+          +        lastFlick = (way, time)
           +        if !moving { last = time }
+          +        if steps, !followsUp, stepping || !moving {
+          +            stepping = true
+          +            velocity = way * (Self.stepLength * Self.stepFriction)
+          +            return
+          +        }
+          +        if stepping { stepping = false; velocity = way * Self.kick; return }
           +        velocity = way * min(Self.top, max(0, along) * 1.3 + Self.kick)
           +    }
           +
@@ -492,23 +615,35 @@ jobs:
           +        let elapsed = min(0.05, max(0, time - (last ?? time)))
           +        last = time
           +        guard elapsed > 0 else { return nil }
-          +        let kept = exp(-Self.friction * elapsed)
-          +        let moved = velocity * ((1 - kept) / Self.friction)
+          +        let friction = stepping ? Self.stepFriction : Self.friction
+          +        let kept = exp(-friction * elapsed)
+          +        let moved = velocity * ((1 - kept) / friction)
           +        velocity = velocity * kept
-          +        if velocity.x * velocity.x + velocity.y * velocity.y < Self.rest * Self.rest { stop() }
+          +        if velocity.x * velocity.x + velocity.y * velocity.y < Self.rest * Self.rest {
+          +            velocity = .zero
+          +            stepping = false
+          +            last = nil
+          +        }
           +        return moved
           +    }
           +
           +    public mutating func stop() {
           +        velocity = .zero
+          +        stepping = false
           +        last = nil
+          +        lastFlick = nil
           +    }
           +}
           diff --git a/Tests/KinesisCoreTests/BandModelCaptureTests.swift b/Tests/KinesisCoreTests/BandModelCaptureTests.swift
-          index 1e046b1..6bc8631 100644
+          index 1e046b1..9fd92b8 100644
           --- a/Tests/KinesisCoreTests/BandModelCaptureTests.swift
           +++ b/Tests/KinesisCoreTests/BandModelCaptureTests.swift
-          @@ -24,15 +24,15 @@ private func reply(_ request: BandModelCapture.Request, readback: UInt64? = nil,
+          @@ -20,19 +20,20 @@ private func reply(_ request: BandModelCapture.Request, readback: UInt64? = nil,
+                   payload = BandWire.field(5, [3, 4, 6, 22, 23].reduce(into: Data()) { $0 += BandWire.field($1, ($1 == 3 || $1 == 6 || enabled) ? 1 : 0) })
+               case .claim: payload = BandWire.field(14, BandWire.field(1, BandWire.field(1, 38)))
+          +    case .find: payload = Data() // never sent: it becomes info requests
+               case .info(let id):
+                   let name = id == 27 ? "data-collection" : "data-collection-model"
                    payload = BandWire.field(14, BandWire.field(2, BandWire.field(4, UInt64(id)) + BandWire.field(3, Data(name.utf8))))
                case .write(let id, _):
           -        payload = BandWire.field(14, BandWire.field(3, BandWire.field(1, UInt64(id)) + BandWire.field(2, 1) + BandWire.field(3, code)))
@@ -527,7 +662,7 @@ jobs:
           +        payload = BandWire.field(14, BandWire.field(3, BandWire.field(1, request.setting) + BandWire.field(3, code)
                        + BandWire.field(id == 27 ? 8 : 11, scalar)))
                case .config: payload = BandWire.field(6, BandWire.field(46, BandWire.field(3, 2) + BandWire.field(5, 9)))
-          @@ -198,2 +198,22 @@ private func restored(_ capture: BandModelCapture, from start: Double, dropping
+          @@ -198,2 +199,22 @@ private func restored(_ capture: BandModelCapture, from start: Double, dropping
                #expect(capture.status.phase == .finished && !capture.status.restorationVerified)
            }
           +
@@ -552,10 +687,10 @@ jobs:
           +}
           diff --git a/Tests/KinesisCoreTests/ThumbGlideTests.swift b/Tests/KinesisCoreTests/ThumbGlideTests.swift
           new file mode 100644
-          index 0000000..89a1ac5
+          index 0000000..3843fd8
           --- /dev/null
           +++ b/Tests/KinesisCoreTests/ThumbGlideTests.swift
-          @@ -0,0 +1,35 @@
+          @@ -0,0 +1,52 @@
           +import Testing
           +@testable import KinesisCore
           +
@@ -590,6 +725,23 @@ jobs:
           +    glide.flick(.right, at: 0)
           +    glide.flick(.down, at: 0.1)
           +    #expect(glide.velocity.x == 0 && glide.velocity.y > 0)
+          +}
+          +
+          +@Test func aSingleFlickIsASmallStepAndAQuickSecondOneGlides() {
+          +    var glide = ThumbGlide()
+          +    glide.flick(.left, at: 0, steps: true)
+          +    let step = run(&glide, from: 0, for: 1)
+          +    #expect(step.x < -11 && step.x > -15 && !glide.moving)
+          +    // Unhurried flicks stay small, one after another.
+          +    glide.flick(.left, at: 1, steps: true)
+          +    #expect(glide.stepping)
+          +    glide.flick(.left, at: 1.3, steps: true)
+          +    #expect(!glide.stepping && glide.velocity.x == -ThumbGlide.kick)
+          +    // A flick back brakes, and the one after it is a small step again.
+          +    glide.flick(.right, at: 1.4, steps: true)
+          +    #expect(!glide.moving)
+          +    glide.flick(.right, at: 1.6, steps: true)
+          +    #expect(glide.stepping && glide.velocity.x > 0)
           +}
           END_OF_PATCH
           git apply --whitespace=nowarn ../round3.patch
