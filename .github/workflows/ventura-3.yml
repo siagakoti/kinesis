@@ -7,7 +7,12 @@ permissions:
   contents: read
 jobs:
   app:
-    runs-on: macos-15-intel
+    # Two kinds of Mac at once: use whichever finishes first. Both make the same app.
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.mac }}
     steps:
       - uses: actions/checkout@v4
       - name: earlier changes
@@ -1549,7 +1554,7 @@ jobs:
           ditto -c -k --keepParent dist/Kinesis.app Kinesis-Ventura.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: Kinesis-Ventura
+          name: Kinesis-Ventura-${{ matrix.mac }}
           path: Kinesis-Ventura.zip
       - name: test it
         continue-on-error: true
