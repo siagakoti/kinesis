@@ -17,7 +17,7 @@ jobs:
           bash -e ../a.sh
           git checkout FETCH_HEAD -- Tests
           python3 ../b.py
-      - name: handwriting fix, glasses note, thumb glide and trackpad test
+      - name: handwriting fix, glasses note, thumb glide, trackpad test and blender link
         run: |
           cat > ../round3.patch <<'END_OF_PATCH'
           diff --git a/Sources/Kinesis/BandConnection.swift b/Sources/Kinesis/BandConnection.swift
@@ -61,10 +61,10 @@ jobs:
                func restartMotionStreams() {
                    guard let session, !stopping, !disconnecting else { return }
           diff --git a/Sources/Kinesis/BandModel.swift b/Sources/Kinesis/BandModel.swift
-          index 75a81bc..1000175 100644
+          index 75a81bc..547e225 100644
           --- a/Sources/Kinesis/BandModel.swift
           +++ b/Sources/Kinesis/BandModel.swift
-          @@ -133,4 +133,28 @@ final class BandModel: ObservableObject {
+          @@ -133,4 +133,48 @@ final class BandModel: ObservableObject {
                    }
                }
           +    /// Thumb flicks move the pointer, and the arm doesn't.
@@ -84,8 +84,28 @@ jobs:
           +    /// When the middle finger pinched, until it lets go or counts as a hold.
           +    private var middlePress: Double?
           +    private static let middleHoldTime = 0.45
-          +    private static let scrollReach = 2.5
+          +    /// How far one lone flick moves the pointer, in points.
+          +    @Published var glideStep = ThumbGlide.standardStep {
+          +        didSet { glide.stepLength = glideStep; defaults.set(glideStep, forKey: "glideStep") }
+          +    }
+          +    static let glideSteps = 1.0...200.0
+          +    /// How soon a second flick must follow to glide, in seconds.
+          +    @Published var glideQuick = ThumbGlide.standardQuick {
+          +        didSet { glide.quick = glideQuick; defaults.set(glideQuick, forKey: "glideQuick") }
+          +    }
+          +    static let glideQuicks = 0.1...1.5
+          +    /// How far one flick scrolls, in points.
+          +    @Published var scrollFlick = BandModel.standardScroll {
+          +        didSet { defaults.set(scrollFlick, forKey: "scrollFlick") }
+          +    }
+          +    static let standardScroll = 340.0
+          +    static let scrollFlicks = 20.0...3000.0
           +    private var glide = ThumbGlide()
+          +    /// Pinches and wrist turns go to Blender, and to nothing on this Mac.
+          +    @Published private(set) var blenderLinked = false
+          +    @Published private(set) var blenderListening = false
+          +    private(set) var blenderAddress = ""
+          +    private let blenderLink = BlenderLink()
           +    /// Where the glide put the pointer, kept to a fraction of a point.
           +    private var glideAt: CGPoint?
           +    /// What the band said when asked for its trackpad stream.
@@ -93,13 +113,46 @@ jobs:
           +    @Published private(set) var trackpadTesting = false
                static let standardSteadiness = 0.5
                @Published var cursorSteadiness = standardSteadiness {
-          @@ -476,4 +500,5 @@ final class BandModel: ObservableObject {
+          @@ -476,4 +520,10 @@ final class BandModel: ObservableObject {
                    startsAutomatically = defaults.bool(forKey: "startsAutomatically")
                    developerMode = defaults.bool(forKey: "developerMode")
           +        thumbGlide = defaults.bool(forKey: "thumbGlide")
+          +        if let saved = defaults.object(forKey: "glideStep") as? Double, Self.glideSteps.contains(saved) { glideStep = saved }
+          +        if let saved = defaults.object(forKey: "glideQuick") as? Double, Self.glideQuicks.contains(saved) { glideQuick = saved }
+          +        if let saved = defaults.object(forKey: "scrollFlick") as? Double, Self.scrollFlicks.contains(saved) { scrollFlick = saved }
+          +        glide.stepLength = glideStep
+          +        glide.quick = glideQuick
                    let speed = defaults.double(forKey: "pointerSpeed")
                    if PointerReach.speeds.contains(speed) {
-          @@ -807,4 +832,7 @@ final class BandModel: ObservableObject {
+          @@ -794,5 +844,27 @@ final class BandModel: ObservableObject {
+               }
+           
+          +    func setBlenderLinked(_ linked: Bool) {
+          +        guard linked != blenderLinked, !linked || (live && handConfirmed) else { return }
+          +        if linked {
+          +            do { try blenderLink.open() } catch {
+          +                self.error = error.localizedDescription
+          +                return
+          +            }
+          +            setAirCursorEnabled(false)
+          +            blenderAddress = BlenderLink.localAddress() ?? ""
+          +        } else {
+          +            blenderLink.close()
+          +        }
+          +        blenderLinked = linked
+          +        blenderListening = false
+          +        router.reset()
+          +        resetDial()
+          +        dialEngaged = false
+          +        updateMotionStreams()
+          +        lastAction = linked ? "Blender link on" : "Blender link off"
+          +    }
+          +
+               func setAirCursorEnabled(_ enabled: Bool) {
+          +        if enabled { setBlenderLinked(false) }
+                   if !enabled { cancelPointerCalibration(); releaseHeldButton() }
+                   guard !enabled || (canUseAirCursor && pointerCalibration == nil) else { return }
+          @@ -807,4 +879,7 @@ final class BandModel: ObservableObject {
                    cursorPacer.clear()
                    pointerHome.reset()
           +        glide.stop()
@@ -107,7 +160,7 @@ jobs:
           +        middlePress = nil
                    cursorLastPosted = nil
                    if enabled {
-          @@ -863,7 +891,72 @@ final class BandModel: ObservableObject {
+          @@ -863,7 +938,72 @@ final class BandModel: ObservableObject {
                }
            
           +    /// Posts this frame's share of a thumb glide.
@@ -127,7 +180,7 @@ jobs:
           +        }
           +        if thumbScrolling {
           +            guard let moved = glide.step(at: now) else { return }
-          +            scrollRest = scrollRest + moved * Self.scrollReach
+          +            scrollRest = scrollRest + moved * (scrollFlick / ThumbGlide.flickReach)
           +            let x = scrollRest.x.rounded(.towardZero), y = scrollRest.y.rounded(.towardZero)
           +            guard x != 0 || y != 0 else { return }
           +            scrollRest = scrollRest - SIMD2(x, y)
@@ -180,7 +233,18 @@ jobs:
           +        }
                    guard airCursorEnabled, canUseAirCursor, now - cursorLastOrientation <= 0.15 else { cursorPacer.clear(); return }
                    guard controls.trusted else { pause(); return }
-          @@ -1358,4 +1451,16 @@ final class BandModel: ObservableObject {
+          @@ -1343,4 +1483,10 @@ final class BandModel: ObservableObject {
+                       }
+                       guard let gesture = router.gesture(from: message, now: now) else { return }
+          +            if blenderLinked, !modelCaptureStatus.active {
+          +                if case .swipe(let direction) = gesture { blenderLink.flick(direction) }
+          +                lastGesture = gesture.label
+          +                recognizedGesture = gesture
+          +                return
+          +            }
+                       // The band keeps recognizing gestures while it runs another model, as its
+                       // handwriting one, though controls are paused. The gesture bound to handwriting
+          @@ -1358,4 +1504,16 @@ final class BandModel: ObservableObject {
                            }
                        }
           +            if airCursorEnabled, thumbGlide, case .swipe(let direction) = gesture {
@@ -197,7 +261,31 @@ jobs:
           +            }
                        if airCursorEnabled { steadyCursor(until: now + 0.12) }
                        let action: MacAction
-          @@ -1576,4 +1681,8 @@ final class BandModel: ObservableObject {
+          @@ -1381,5 +1539,5 @@ final class BandModel: ObservableObject {
+                       dispatch(action)
+                   case .dialState(let engaged):
+          -            guard !airCursorEnabled, pointerCalibration == nil else { return }
+          +            guard !airCursorEnabled, !blenderLinked, pointerCalibration == nil else { return }
+                       guard live, pendingHand == nil, abs(now - event.receivedAt) <= 0.35, !linkIsLate(at: now) else { resetDial(); return }
+                       // A pinch that turned has just ended: the release is not a tap.
+          @@ -1393,5 +1551,5 @@ final class BandModel: ObservableObject {
+                       }
+                   case .dialTurn(let rotation):
+          -            guard !airCursorEnabled, pointerCalibration == nil else { return }
+          +            guard !airCursorEnabled, !blenderLinked, pointerCalibration == nil else { return }
+                       guard live, handConfirmed, dialEngaged, abs(now - event.receivedAt) <= 0.35, rotation.isFinite else { return }
+                       guard !linkIsLate(at: now) else { resetDial(); dialEngaged = false; return }
+          @@ -1415,4 +1573,9 @@ final class BandModel: ObservableObject {
+                       // the pointer, and the gap re-anchors it when fresh data returns.
+                       guard delay <= Self.lateInput else { return }
+          +            if blenderLinked {
+          +                let listening = blenderLink.exchange(quaternion: values, forearm: ForearmAim.forearmAxis(for: bandHand),
+          +                                                     finger: pinchedFinger, at: now)
+          +                if listening != blenderListening { blenderListening = listening }
+          +            }
+                       recentAims.append((event.receivedAt, aim))
+                       recentAims.removeAll { event.receivedAt - $0.time > 0.6 }
+          @@ -1576,4 +1739,8 @@ final class BandModel: ObservableObject {
                        }
                        if pinchedFinger == message.finger { pinchedFinger = nil }
           +            if message.finger == "middle", middlePress != nil {
@@ -206,7 +294,7 @@ jobs:
           +            }
                        return
                    }
-          @@ -1587,4 +1696,12 @@ final class BandModel: ObservableObject {
+          @@ -1587,4 +1754,12 @@ final class BandModel: ObservableObject {
                    if airPointer.approach != .tracking { guardCursorClick(at: message.receivedAt - linkDelay) }
                    pinchedFinger = message.finger
           +        glide.stop()
@@ -219,7 +307,7 @@ jobs:
           +        }
                    let button: CGMouseButton = message.finger == "index" ? .left : .right
                    // One button at a time, like a trackpad.
-          @@ -1615,4 +1732,20 @@ final class BandModel: ObservableObject {
+          @@ -1615,4 +1790,20 @@ final class BandModel: ObservableObject {
                }
            
           +    private func rightClickOnRelease() {
@@ -240,6 +328,13 @@ jobs:
           +
                /// Absorbs the drift after a pinch or a release: movement still waiting is dropped
                /// with it, as it would carry the pointer on past the click.
+          @@ -1676,5 +1867,5 @@ final class BandModel: ObservableObject {
+               /// calibration, and the readings page use it. The gyro stays on for the dial.
+               var wantedMotionStreams: MotionStreams {
+          -        MotionStreams(gyro: true, orientation: airCursorEnabled || pointerCalibration != nil || readingsVisible
+          +        MotionStreams(gyro: true, orientation: airCursorEnabled || blenderLinked || pointerCalibration != nil || readingsVisible
+                                     || cursorPageVisible || MotionLog.shared.isOn)
+               }
           diff --git a/Sources/Kinesis/BandModelRecording.swift b/Sources/Kinesis/BandModelRecording.swift
           index 02b437c..b7010a5 100644
           --- a/Sources/Kinesis/BandModelRecording.swift
@@ -251,24 +346,175 @@ jobs:
           +                let readyDeadline = ContinuousClock.now + .seconds(95)
                            while model.modelCaptureStatus.phase != .ready {
                                guard model.live, model.modelCaptureStatus.active, ContinuousClock.now < readyDeadline else {
+          diff --git a/Sources/Kinesis/BlenderLink.swift b/Sources/Kinesis/BlenderLink.swift
+          new file mode 100644
+          index 0000000..5801bee
+          --- /dev/null
+          +++ b/Sources/Kinesis/BlenderLink.swift
+          @@ -0,0 +1,119 @@
+          +import Darwin
+          +import Foundation
+          +import KinesisCore
+          +
+          +/// Sends the wrist's orientation and pinches to the Neural Band add-on in Blender, on this
+          +/// Mac or another computer on the same network. The add-on asks first, once a second, and
+          +/// only the computer that asked gets anything. Everything that decides how a bone turns
+          +/// lives in the add-on, so it can change without a new build of Kinesis.
+          +@MainActor final class BlenderLink {
+          +    static let port: UInt16 = 47474
+          +    private static let hello = Array("KB1?".utf8)
+          +    /// An add-on that stops asking for this long is gone.
+          +    private static let patience = 3.5
+          +
+          +    private var handle: Int32 = -1
+          +    private var peer: sockaddr_in?
+          +    private var heardAt = -Double.infinity
+          +    private var sentAt = -Double.infinity
+          +    private var sequence: UInt64 = 0
+          +    private var flicks = 0
+          +    private var lastFlick = "none"
+          +
+          +    var isOpen: Bool { handle >= 0 }
+          +
+          +    func open() throws {
+          +        guard handle < 0 else { return }
+          +        let new = socket(AF_INET, SOCK_DGRAM, 0)
+          +        guard new >= 0 else { throw KinesisError(message: "macOS couldn't open the link to Blender") }
+          +        _ = fcntl(new, F_SETFL, O_NONBLOCK)
+          +        var address = sockaddr_in()
+          +        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+          +        address.sin_family = sa_family_t(AF_INET)
+          +        address.sin_port = Self.port.bigEndian
+          +        address.sin_addr.s_addr = INADDR_ANY
+          +        let bound = withUnsafePointer(to: &address) { pointer in
+          +            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          +                bind(new, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+          +            }
+          +        }
+          +        guard bound == 0 else {
+          +            _ = Darwin.close(new)
+          +            throw KinesisError(message: "another app is using the link to Blender")
+          +        }
+          +        handle = new
+          +    }
+          +
+          +    func close() {
+          +        if handle >= 0 { _ = Darwin.close(handle) }
+          +        handle = -1
+          +        peer = nil
+          +        heardAt = -.infinity
+          +    }
+          +
+          +    func flick(_ direction: SwipeDirection) {
+          +        flicks += 1
+          +        lastFlick = direction.rawValue
+          +    }
+          +
+          +    /// Hears any add-on that asked, sends it this sample, and says whether one is listening.
+          +    func exchange(quaternion: SIMD4<Double>, forearm: SIMD3<Double>, finger: String?, at now: Double) -> Bool {
+          +        guard handle >= 0 else { return false }
+          +        listen(at: now)
+          +        guard var to = peer, now - heardAt < Self.patience else {
+          +            peer = nil
+          +            return false
+          +        }
+          +        // Two samples share each radio batch, so half of them say all there is.
+          +        guard now - sentAt >= 0.012 else { return true }
+          +        sentAt = now
+          +        sequence += 1
+          +        let numbers = [quaternion.x, quaternion.y, quaternion.z, quaternion.w, forearm.x, forearm.y, forearm.z]
+          +            .map { String(format: "%.6f", $0) }.joined(separator: " ")
+          +        let message = Array("KB1 \(sequence) \(finger ?? "none") \(numbers) \(flicks) \(lastFlick)".utf8)
+          +        _ = withUnsafePointer(to: &to) { pointer in
+          +            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          +                sendto(handle, message, message.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+          +            }
+          +        }
+          +        return true
+          +    }
+          +
+          +    private func listen(at now: Double) {
+          +        let room = 64
+          +        var buffer = [UInt8](repeating: 0, count: room)
+          +        for _ in 0..<8 {
+          +            var from = sockaddr_in()
+          +            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+          +            let count = withUnsafeMutablePointer(to: &from) { pointer in
+          +                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          +                    recvfrom(handle, &buffer, room, 0, $0, &length)
+          +                }
+          +            }
+          +            guard count > 0 else { return }
+          +            guard Array(buffer.prefix(count)) == Self.hello else { continue }
+          +            // The first to ask keeps the link until it stops asking.
+          +            if let peer, now - heardAt < Self.patience,
+          +               peer.sin_addr.s_addr != from.sin_addr.s_addr || peer.sin_port != from.sin_port { continue }
+          +            peer = from
+          +            heardAt = now
+          +        }
+          +    }
+          +
+          +    /// This Mac's address on the local network, to type into the add-on if it can't find it.
+          +    static func localAddress() -> String? {
+          +        var list: UnsafeMutablePointer<ifaddrs>?
+          +        guard getifaddrs(&list) == 0 else { return nil }
+          +        defer { freeifaddrs(list) }
+          +        var next = list
+          +        while let entry = next {
+          +            next = entry.pointee.ifa_next
+          +            guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
+          +                  String(cString: entry.pointee.ifa_name).hasPrefix("en") else { continue }
+          +            var host = [CChar](repeating: 0, count: 64)
+          +            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, 64, nil, 0, NI_NUMERICHOST) == 0 else { continue }
+          +            return host.withUnsafeBufferPointer { $0.baseAddress.map { String(cString: $0) } }
+          +        }
+          +        return nil
+          +    }
+          +}
           diff --git a/Sources/Kinesis/CursorPage.swift b/Sources/Kinesis/CursorPage.swift
-          index fe96e51..08ba4a5 100644
+          index fe96e51..061f508 100644
           --- a/Sources/Kinesis/CursorPage.swift
           +++ b/Sources/Kinesis/CursorPage.swift
-          @@ -18,4 +18,6 @@ struct CursorPage: View {
+          @@ -18,8 +18,16 @@ struct CursorPage: View {
                private var status: String? {
                    if model.cursorRepositioning { return "parked · let go of Option" }
           +        if model.airCursorEnabled, model.thumbGlide { return model.thumbScrolling ? "flick to scroll · hold a middle pinch to go back to the pointer · esc to stop"
           +            : "one flick for a small step · quick flicks to glide · hold a middle pinch to scroll · esc to stop" }
                    if model.airCursorEnabled { return "pinch to click · hold to drag · middle pinch to right-click · esc to stop" }
                    return model.canUseAirCursor ? nil : "connect your band and turn on controls"
-          @@ -33,5 +35,16 @@ struct CursorPage: View {
+               }
+           
+          +    private var blenderStatus: String {
+          +        guard model.blenderLinked else { return "pinch and turn your wrist to rotate bones in blender" }
+          +        if model.blenderListening { return "blender is listening · pinch and turn" }
+          +        return model.blenderAddress.isEmpty ? "waiting for blender" : "waiting for blender · this mac is \(model.blenderAddress)"
+          +    }
+          +
+               var body: some View {
+                   VStack(alignment: .leading, spacing: 26) {
+          @@ -33,5 +41,32 @@ struct CursorPage: View {
                            Text(status).font(KinesisType.caption).foregroundStyle(KinesisStyle.secondary)
                        }
           -            ArmMirror(model: model)
           +            Group {
           +                OpenRow(title: "thumb glide", detail: "flick your thumb instead of moving your arm") {
           +                    Toggle("Thumb glide", isOn: $model.thumbGlide).toggleStyle(KinesisToggleStyle())
+          +                }
+          +                if model.thumbGlide {
+          +                    OpenRow(title: "small step", detail: "how far one flick moves the pointer") {
+          +                        NumberBox(value: $model.glideStep, range: BandModel.glideSteps, step: 1, unit: "points", label: "Small step")
+          +                    }
+          +                    OpenRow(title: "quick flick", detail: "flick again within this long to glide") {
+          +                        NumberBox(value: $model.glideQuick, range: BandModel.glideQuicks, step: 0.05, unit: "seconds", label: "Quick flick")
+          +                    }
+          +                    OpenRow(title: "scroll flick", detail: "how far one flick scrolls") {
+          +                        NumberBox(value: $model.scrollFlick, range: BandModel.scrollFlicks, step: 20, unit: "points", label: "Scroll flick")
+          +                    }
+          +                }
+          +                OpenRow(title: "blender link", detail: blenderStatus) {
+          +                    Toggle("Blender link", isOn: Binding(get: { model.blenderLinked }, set: { model.setBlenderLinked($0) }))
+          +                        .toggleStyle(KinesisToggleStyle())
+          +                        .disabled(!model.blenderLinked && !(model.live && model.handConfirmed))
           +                }
           +                OpenRow(title: "trackpad test", detail: model.trackpadReport.isEmpty
           +                            ? "asks your band for smooth thumb tracking. no one knows yet if it answers." : model.trackpadReport) {
@@ -280,6 +526,51 @@ jobs:
           +            }
            
                        Lever(title: "speed", value: String(format: "%.0f° across this screen", degreesAcross), slower: "slower", faster: "faster",
+          @@ -124,4 +159,44 @@ private struct ArmMirror: View {
+           }
+           
+          +/// A number to type or nudge with the arrows, kept within its range.
+          +private struct NumberBox: View {
+          +    @Binding var value: Double
+          +    let range: ClosedRange<Double>
+          +    let step: Double
+          +    let unit: String
+          +    let label: String
+          +    @State private var text = ""
+          +    @FocusState private var focused: Bool
+          +
+          +    private var shown: String {
+          +        value == value.rounded() ? String(format: "%.0f", value) : String(format: "%.2f", value)
+          +    }
+          +
+          +    private func commit() {
+          +        if let typed = Double(text.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)), typed.isFinite {
+          +            value = min(max(typed, range.lowerBound), range.upperBound)
+          +        }
+          +        text = shown
+          +    }
+          +
+          +    var body: some View {
+          +        HStack(spacing: 6) {
+          +            TextField(label, text: $text)
+          +                .labelsHidden()
+          +                .textFieldStyle(.roundedBorder)
+          +                .multilineTextAlignment(.trailing)
+          +                .frame(width: 64)
+          +                .focused($focused)
+          +                .onSubmit { commit() }
+          +            Stepper(label, value: $value, in: range, step: step).labelsHidden()
+          +            Text(unit).font(KinesisType.caption).foregroundStyle(KinesisStyle.secondary)
+          +                .frame(width: 52, alignment: .leading)
+          +        }
+          +        .onAppear { text = shown }
+          +        .onChange(of: focused) { isFocused in if !isFocused { commit() } }
+          +        .onChange(of: value) { _ in text = shown }
+          +    }
+          +}
+          +
+           /// One setting: its name, its value, and its control.
+           private struct Lever<Control: View>: View {
           diff --git a/Sources/Kinesis/MacShortcuts.swift b/Sources/Kinesis/MacShortcuts.swift
           index a513b92..0c17cd1 100644
           --- a/Sources/Kinesis/MacShortcuts.swift
@@ -550,10 +841,10 @@ jobs:
                        return modelCapture.drainEvents()
           diff --git a/Sources/KinesisCore/ThumbGlide.swift b/Sources/KinesisCore/ThumbGlide.swift
           new file mode 100644
-          index 0000000..4c7417a
+          index 0000000..a67da67
           --- /dev/null
           +++ b/Sources/KinesisCore/ThumbGlide.swift
-          @@ -0,0 +1,80 @@
+          @@ -0,0 +1,88 @@
           +import Foundation
           +
           +/// Moves the pointer by thumb flicks, with the arm at rest. The band reports that the
@@ -570,11 +861,17 @@ jobs:
           +    static let rest = 14.0
           +    /// Slower than this, a flick back is a new move, not a brake.
           +    static let brakeSpeed = 60.0
-          +    /// How far one aiming step goes in points, how sharply it stops, and how soon
-          +    /// a second flick must follow to glide instead.
-          +    static let stepLength = 14.0
+          +    /// How sharply an aiming step stops.
           +    static let stepFriction = 12.0
-          +    static let quick = 0.5
+          +    /// How far one flick at full kick carries before it rests, in points.
+          +    public static let flickReach = (kick - rest) / friction
+          +    public static let standardStep = 14.0
+          +    public static let standardQuick = 0.5
+          +
+          +    /// How far one aiming step goes, in points.
+          +    public var stepLength = standardStep
+          +    /// How soon a second flick must follow to glide instead, in seconds.
+          +    public var quick = standardQuick
           +
           +    public private(set) var velocity = SIMD2<Double>.zero
           +    /// The current movement is an aiming step, which keeps its length at any pointer speed.
@@ -597,12 +894,12 @@ jobs:
           +        }
           +        let along = velocity.x * way.x + velocity.y * way.y
           +        if !stepping, along < -Self.brakeSpeed { stop(); return }
-          +        let followsUp = lastFlick.map { $0.way == way && time - $0.time <= Self.quick } ?? false
+          +        let followsUp = lastFlick.map { $0.way == way && time - $0.time <= quick } ?? false
           +        lastFlick = (way, time)
           +        if !moving { last = time }
           +        if steps, !followsUp, stepping || !moving {
           +            stepping = true
-          +            velocity = way * (Self.stepLength * Self.stepFriction)
+          +            velocity = way * (stepLength * Self.stepFriction)
           +            return
           +        }
           +        if stepping { stepping = false; velocity = way * Self.kick; return }
@@ -617,9 +914,11 @@ jobs:
           +        guard elapsed > 0 else { return nil }
           +        let friction = stepping ? Self.stepFriction : Self.friction
           +        let kept = exp(-friction * elapsed)
-          +        let moved = velocity * ((1 - kept) / friction)
+          +        var moved = velocity * ((1 - kept) / friction)
           +        velocity = velocity * kept
           +        if velocity.x * velocity.x + velocity.y * velocity.y < Self.rest * Self.rest {
+          +            // A step covers its whole length, however small.
+          +            if stepping { moved = moved + velocity * (1 / friction) }
           +            velocity = .zero
           +            stepping = false
           +            last = nil
@@ -687,10 +986,10 @@ jobs:
           +}
           diff --git a/Tests/KinesisCoreTests/ThumbGlideTests.swift b/Tests/KinesisCoreTests/ThumbGlideTests.swift
           new file mode 100644
-          index 0000000..3843fd8
+          index 0000000..2bc18cf
           --- /dev/null
           +++ b/Tests/KinesisCoreTests/ThumbGlideTests.swift
-          @@ -0,0 +1,52 @@
+          @@ -0,0 +1,61 @@
           +import Testing
           +@testable import KinesisCore
           +
@@ -742,6 +1041,15 @@ jobs:
           +    #expect(!glide.moving)
           +    glide.flick(.right, at: 1.6, steps: true)
           +    #expect(glide.stepping && glide.velocity.x > 0)
+          +}
+          +
+          +@Test func aStepCoversTheLengthThatWasTyped() {
+          +    for length in [1.0, 6.0, 14.0, 90.0] {
+          +        var glide = ThumbGlide()
+          +        glide.stepLength = length
+          +        glide.flick(.down, at: 0, steps: true)
+          +        #expect(abs(run(&glide, from: 0, for: 1.5).y - length) < 0.01 && !glide.moving)
+          +    }
           +}
           END_OF_PATCH
           git apply --whitespace=nowarn ../round3.patch
